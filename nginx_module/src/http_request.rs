@@ -20,8 +20,9 @@ use crate::{
         ngx_http_core_main_conf_t, ngx_http_core_module, ngx_http_core_run_phases,
         ngx_http_finalize_request, ngx_http_get_indexed_variable, ngx_http_headers_in_t,
         ngx_http_headers_out_t, ngx_http_output_filter, ngx_http_parse_multi_header_lines,
-        ngx_http_request_t, ngx_http_send_header, ngx_http_variable_t, ngx_list_part_t,
-        ngx_list_push, ngx_list_t, ngx_module_t, ngx_pcalloc, ngx_posted_events, ngx_table_elt_t,
+        ngx_http_request_t, ngx_http_run_posted_requests, ngx_http_send_header,
+        ngx_http_variable_t, ngx_list_part_t, ngx_list_push, ngx_list_t, ngx_module_t, ngx_pcalloc,
+        ngx_posted_events, ngx_table_elt_t,
     },
     connection::Connection,
     ngx_post_event, ngx_str_t,
@@ -533,10 +534,31 @@ impl<'a> HttpRequest<'a> {
     }
 
     pub fn resume(&self) {
+        let r = &self.0 as *const ngx_http_request_t as *mut ngx_http_request_t;
+
         unsafe {
-            ngx_http_core_run_phases(
-                &self.0 as *const ngx_http_request_t as *mut ngx_http_request_t,
-            )
+            // Capture the connection before re-entering the phase engine: the
+            // request may be finalized and freed inside it. This mirrors
+            // ngx_http_request_handler(), which reads `c` from the event and
+            // only then runs the handler.
+            let c = (*r).connection;
+
+            ngx_http_core_run_phases(r);
+
+            // Resuming here means the rest of the request -- content
+            // phase, output filters, finalize -- runs on this stack, which is
+            // the daemon callback's, not ngx_http_request_handler()'s. Nothing
+            // above us drains r->main->posted_requests, so a subrequest posted
+            // during the resume (the slice filter posts one per slice boundary)
+            // is orphaned until some unrelated event happens to touch the
+            // connection. For a range crossing a slice boundary that meant the
+            // client got the first slice's tail and then nothing until it gave
+            // up at the router's 30s proxy_read_timeout, logged as
+            // body_bytes_sent=0 with request_completion=OK.
+            //
+            // ngx_http_run_posted_requests() checks c->destroyed first, so it
+            // is safe on a connection torn down by the phase run above.
+            ngx_http_run_posted_requests(c);
         }
     }
 
