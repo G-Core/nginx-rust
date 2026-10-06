@@ -411,6 +411,20 @@ impl Inner {
         }
     }
 
+    /// Whether `conn` is still the connection this socket is using. Every
+    /// reconnect goes through a timer, so within one event handler a closed
+    /// connection is never replaced by a new one under the same pointer.
+    fn owns(&self, conn: *mut ngx_connection_t) -> bool {
+        match self.state.try_borrow() {
+            Ok(state) => match &*state {
+                State::WaitServerHandshake { conn: own, .. }
+                | State::Connected { conn: own, .. } => *own == conn,
+                State::Disconnected { .. } => false,
+            },
+            Err(_) => false,
+        }
+    }
+
     fn notify(&self, event: SocketEvent) {
         match self.on_event.try_borrow_mut() {
             Ok(mut on_event) => (on_event)(event),
@@ -634,8 +648,17 @@ unsafe extern "C" fn on_read(rev: *mut ngx_event_t) {
             let started = Instant::now();
             let mut delivered = false;
             let mut buf = [0; 16384];
+            let conn_ptr: *mut ngx_connection_t = conn;
             loop {
-                let result = recv(conn, buf.as_mut_ptr(), buf.len());
+                // A failed handshake, a write error or a callback (e.g. the
+                // daemon proxy reconnecting on a decode error) may have closed
+                // this connection. Its slot goes back to nginx's free list and
+                // the requests resumed by the `Disconnected` notification can
+                // take it for an upstream connection, so never touch it again.
+                if !(*data).owns(conn_ptr) {
+                    break;
+                }
+                let result = recv(conn_ptr, buf.as_mut_ptr(), buf.len());
                 if result > 0 {
                     let mut handshake_done = false;
                     let mut handshake_failed = false;
@@ -733,7 +756,7 @@ unsafe extern "C" fn on_read(rev: *mut ngx_event_t) {
                     (*data).disconnect(DisconnectReason::Eof, "on_read: state borrow (result=0)");
                     break;
                 } else if result == NGX_AGAIN as isize {
-                    if ngx_handle_read_event(conn.read, 0) != NGX_OK as isize {
+                    if ngx_handle_read_event((*conn_ptr).read, 0) != NGX_OK as isize {
                         (*data).disconnect(
                             DisconnectReason::RecvError,
                             "on_read: state borrow (NGX_AGAIN)",
