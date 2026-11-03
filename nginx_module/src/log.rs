@@ -16,7 +16,7 @@ use crate::{
 ///
 pub(crate) unsafe fn ngx_log_error(level: usize, log: *mut ngx_log_t, err: ngx_err_t, msg: &CStr) {
     if (*log).log_level >= level {
-        ngx_log_error_core(level, log, err, msg.as_ptr())
+        ngx_log_error_core(level, log, err, c"%s".as_ptr(), msg.as_ptr())
     }
 }
 
