@@ -300,6 +300,7 @@ impl State {
             _bitfield_align_1: Default::default(),
             _bitfield_1: Default::default(),
             __bindgen_padding_0: Default::default(),
+            ..unsafe { std::mem::zeroed() }
         };
 
         let result = unsafe { ngx_event_connect_peer(&mut pc) };
