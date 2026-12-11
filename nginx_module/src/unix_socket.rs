@@ -297,9 +297,9 @@ impl State {
             log,
             hint: std::ptr::null_mut(),
             sid: std::ptr::null_mut(),
-            _bitfield_align_1: Default::default(),
-            _bitfield_1: Default::default(),
-            __bindgen_padding_0: Default::default(),
+            // Everything else, including the storage bindgen generates for
+            // the bitfields and padding (its field names differ between
+            // bindgen versions), is zeroed.
             ..unsafe { std::mem::zeroed() }
         };
 
