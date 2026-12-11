@@ -18,10 +18,11 @@ use crate::{
     bindings::{
         ngx_alloc_chain_link, ngx_buf_t, ngx_chain_s, ngx_hash_find, ngx_hash_key,
         ngx_http_core_main_conf_t, ngx_http_core_module, ngx_http_core_run_phases,
-        ngx_http_finalize_request, ngx_http_get_indexed_variable, ngx_http_headers_in_t,
-        ngx_http_headers_out_t, ngx_http_output_filter, ngx_http_parse_multi_header_lines,
-        ngx_http_request_t, ngx_http_send_header, ngx_http_variable_t, ngx_list_part_t,
-        ngx_list_push, ngx_list_t, ngx_module_t, ngx_pcalloc, ngx_posted_events, ngx_table_elt_t,
+        ngx_http_discard_request_body, ngx_http_finalize_request, ngx_http_get_indexed_variable,
+        ngx_http_headers_in_t, ngx_http_headers_out_t, ngx_http_output_filter,
+        ngx_http_parse_multi_header_lines, ngx_http_request_t, ngx_http_run_posted_requests,
+        ngx_http_send_header, ngx_http_variable_t, ngx_list_part_t, ngx_list_push, ngx_list_t,
+        ngx_module_t, ngx_pcalloc, ngx_posted_events, ngx_table_elt_t,
     },
     connection::Connection,
     ngx_post_event, ngx_str_t,
@@ -533,10 +534,31 @@ impl<'a> HttpRequest<'a> {
     }
 
     pub fn resume(&self) {
+        let r = &self.0 as *const ngx_http_request_t as *mut ngx_http_request_t;
+
         unsafe {
-            ngx_http_core_run_phases(
-                &self.0 as *const ngx_http_request_t as *mut ngx_http_request_t,
-            )
+            // Capture the connection before re-entering the phase engine: the
+            // request may be finalized and freed inside it. This mirrors
+            // ngx_http_request_handler(), which reads `c` from the event and
+            // only then runs the handler.
+            let c = (*r).connection;
+
+            ngx_http_core_run_phases(r);
+
+            // Resuming here means the rest of the request -- content
+            // phase, output filters, finalize -- runs on this stack, which is
+            // the daemon callback's, not ngx_http_request_handler()'s. Nothing
+            // above us drains r->main->posted_requests, so a subrequest posted
+            // during the resume (the slice filter posts one per slice boundary)
+            // is orphaned until some unrelated event happens to touch the
+            // connection. For a range crossing a slice boundary that meant the
+            // client got the first slice's tail and then nothing until it gave
+            // up at the router's 30s proxy_read_timeout, logged as
+            // body_bytes_sent=0 with request_completion=OK.
+            //
+            // ngx_http_run_posted_requests() checks c->destroyed first, so it
+            // is safe on a connection torn down by the phase run above.
+            ngx_http_run_posted_requests(c);
         }
     }
 
@@ -590,8 +612,13 @@ impl<'a> HttpRequest<'a> {
     /// handler. Without the `finalize` call, the request/connection would leak
     /// until nginx times it out, eventually exhausting `worker_connections`.
     ///
+    /// Returns the `ngx_http_output_filter` result, or `NGX_AGAIN` when the
+    /// response is header-only. `NGX_AGAIN` is **not** a failure: it means the
+    /// data is queued and nginx's writer will flush it.
+    ///
     /// # Safety
-    /// Caller must ensure the request is still valid and no response has been sent yet.
+    /// Caller must ensure the request is still valid. Whether a response was
+    /// already sent is checked here rather than assumed.
     pub unsafe fn send_local_response<K, V>(
         &mut self,
         status: usize,
@@ -603,6 +630,37 @@ impl<'a> HttpRequest<'a> {
         V: AsRef<[u8]>,
     {
         let pool = self.pool().ok_or_else(|| anyhow::anyhow!("pool is null"))?;
+
+        // Something else already responded — the cache, an earlier phase, an
+        // error page. Sending again trips nginx's own "header already sent"
+        // alert and corrupts the response that is already on the wire, so fail
+        // before touching `headers_out`.
+        anyhow::ensure!(self.0.header_sent() == 0, "response already sent");
+
+        // The request ends here with a locally generated response, usually
+        // before anything read the client request body. nginx requires the
+        // body to be discarded (or read) before a keep-alive connection is
+        // reused: otherwise the unread body bytes are parsed as the next
+        // request on that connection, which is HTTP request smuggling.
+        //
+        // This is a no-op when there is no body or when it was already read
+        // or discarded. If discarding fails (e.g. a malformed chunked body)
+        // the connection cannot be made safe for reuse, so close it after
+        // this response instead.
+        //
+        // The final response is already decided, so an `Expect: 100-continue`
+        // must not be answered with "100 Continue": that would only make the
+        // client upload a body that is thrown away. nginx skips the interim
+        // response when the request has no Expect header, so drop the parsed
+        // header. (nginx itself sets `r->expect_tested` here, but that is a
+        // bitfield: the generated setter wrote another bit of the request on
+        // the preprod build and made every local response fail with "header
+        // already sent". A plain pointer field does not depend on bitfield
+        // layout.)
+        self.0.headers_in.expect = std::ptr::null_mut();
+        if ngx_http_discard_request_body(self.ptr_mut()) != NGX_OK as isize {
+            self.0.set_keepalive(0);
+        }
 
         for (key, value) in headers {
             let ngx_key = NgxStr::with_pool(pool, key.as_ref())?;
@@ -620,10 +678,25 @@ impl<'a> HttpRequest<'a> {
         self.0.headers_out.status = status;
         self.0.headers_out.content_length_n = body.len() as i64;
 
+        // Same contract as every `ngx_http_send_header` caller inside nginx:
+        //
+        //     if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) { return rc; }
+        //
+        // A failure is NGX_ERROR or an HTTP status code. NGX_AGAIN (-2) means
+        // the header is buffered because the socket was not writable yet, which
+        // is normal and must not be reported as an error — doing so made the
+        // caller finalize with NGX_ERROR and abort a response that was fine.
+        let rc = ngx_http_send_header(self.ptr_mut());
         anyhow::ensure!(
-            NGX_OK == ngx_http_send_header(self.ptr_mut()) as u32,
-            "ngx_http_send_header failed"
+            rc != NGX_ERROR as isize && rc <= NGX_OK as isize,
+            "ngx_http_send_header failed: rc={rc}"
         );
+
+        // No body is allowed: HEAD, 204, 304, or a filter said so. Pushing a
+        // buffer anyway would desynchronise the response.
+        if self.0.header_only() != 0 {
+            return Ok(rc);
+        }
 
         let buf = ngx_pcalloc(self.0.pool, std::mem::size_of::<ngx_buf_t>()) as *mut ngx_buf_t;
         anyhow::ensure!(!buf.is_null(), "failed to allocate response buffer");

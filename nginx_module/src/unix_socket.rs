@@ -1,7 +1,7 @@
 use libc::{c_void, sockaddr_un};
 use std::{
     borrow::Cow, cell::RefCell, collections::VecDeque, marker::PhantomPinned, mem::MaybeUninit,
-    os::unix::ffi::OsStrExt, path::Path, pin::Pin,
+    os::unix::ffi::OsStrExt, path::Path, pin::Pin, time::Duration, time::Instant,
 };
 
 use crate::log::ngx_log_error;
@@ -16,6 +16,37 @@ use crate::{
 };
 
 pub struct UnixSocket(Pin<Box<Inner>>);
+
+/// Why a live connection went down, as reported through [`SocketEvent`].
+#[derive(Copy, Clone, Debug)]
+pub enum DisconnectReason {
+    /// The peer closed the connection.
+    Eof,
+    /// `recv` failed, or the read event could not be re-armed.
+    RecvError,
+    /// Sending failed, or the write event could not be re-armed.
+    SendError,
+    /// The peer's handshake reply was rejected by `check_server_handshake`.
+    HandshakeFailed,
+}
+
+/// Connection lifecycle and read activity. Delivered to the `on_event`
+/// callback of [`UnixSocket::connect`] with no internal borrow held, so the
+/// callback may call into the socket (e.g. resume requests that check
+/// [`UnixSocket::disconnected`]); an event it triggers itself from inside the
+/// callback is logged and dropped.
+#[derive(Copy, Clone, Debug)]
+pub enum SocketEvent {
+    /// The handshake completed.
+    Connected,
+    /// A live connection (handshaking or connected) went down. Not reported
+    /// for [`UnixSocket::stop`] or for failed reconnect attempts.
+    Disconnected(DisconnectReason),
+    /// One read event that delivered data to `read_event` finished.
+    /// `duration` covers the whole event — every chunk read until `EAGAIN`,
+    /// and whatever `read_event` ran inline for them.
+    ReadDone { duration: Duration },
+}
 
 enum State {
     Connected {
@@ -37,6 +68,7 @@ struct Inner {
     on_read: Box<RefCell<ReadFn>>,
     check_handshake: Box<RefCell<ValidateFn>>,
     after_handshake: Box<RefCell<dyn FnMut() -> Vec<u8> + 'static>>,
+    on_event: Box<RefCell<dyn FnMut(SocketEvent) + 'static>>,
     handshake_msg: Vec<u8>,
     path: String,
     name: Cow<'static, [u8]>,
@@ -75,6 +107,7 @@ impl UnixSocket {
         handshake_msg: Vec<u8>,
         check_server_handshake: impl FnMut(&[u8]) -> anyhow::Result<()> + 'static,
         after_handshake: impl FnMut() -> Vec<u8> + 'static,
+        on_event: impl FnMut(SocketEvent) + 'static,
     ) -> Self {
         let mut dummy_log: Box<ngx_log_t> =
             Box::new(unsafe { MaybeUninit::zeroed().assume_init() });
@@ -124,6 +157,7 @@ impl UnixSocket {
             on_read: Box::new(RefCell::new(read_event)),
             check_handshake: Box::new(RefCell::new(check_server_handshake)),
             after_handshake: Box::new(RefCell::new(after_handshake)),
+            on_event: Box::new(RefCell::new(on_event)),
             handshake_msg,
             path,
             name,
@@ -174,6 +208,30 @@ impl UnixSocket {
         }
     }
 
+    /// Bytes queued for the peer and not yet accepted by the kernel.
+    pub fn pending_write_bytes(&self) -> usize {
+        match self.0.state.try_borrow() {
+            Ok(state) => match &*state {
+                State::Connected { buffers, .. } | State::WaitServerHandshake { buffers, .. } => {
+                    buffers.pending_bytes()
+                }
+                State::Disconnected { .. } => 0,
+            },
+            Err(_) => 0,
+        }
+    }
+
+    /// Drop the connection and reconnect, e.g. after the caller found the
+    /// inbound stream unrecoverable. Unlike [`UnixSocket::stop`], which is
+    /// final, this schedules a reconnect. No [`SocketEvent`] is reported: the
+    /// caller knows why it gave up on the connection.
+    pub fn reconnect(&self) {
+        unsafe {
+            self.0.reset("reconnect: state borrow");
+        }
+    }
+
+    /// Drop the connection for good: no reconnect is scheduled. For shutdown.
     pub fn stop(&self) {
         unsafe {
             // create a dummy event, but don't schedule it
@@ -239,9 +297,10 @@ impl State {
             log,
             hint: std::ptr::null_mut(),
             sid: std::ptr::null_mut(),
-            _bitfield_align_1: Default::default(),
-            _bitfield_1: Default::default(),
-            __bindgen_padding_0: Default::default(),
+            // Everything else, including the storage bindgen generates for
+            // the bitfields and padding (its field names differ between
+            // bindgen versions), is zeroed.
+            ..unsafe { std::mem::zeroed() }
         };
 
         let result = unsafe { ngx_event_connect_peer(&mut pc) };
@@ -343,12 +402,63 @@ impl Inner {
             } // Already borrowed, skip this send attempt
         };
 
-        if let State::Connected { conn, buffers } = &mut *state {
-            if let Err(Disconnected) = buffers.send(*conn) {
+        let failed = match &mut *state {
+            State::Connected { conn, buffers } => buffers.send(*conn).is_err(),
+            _ => false,
+        };
+        drop(state);
+        if failed {
+            self.disconnect(DisconnectReason::SendError, "send: state borrow");
+        }
+    }
+
+    /// Whether `conn` is still the connection this socket is using. Every
+    /// reconnect goes through a timer, so within one event handler a closed
+    /// connection is never replaced by a new one under the same pointer.
+    fn owns(&self, conn: *mut ngx_connection_t) -> bool {
+        match self.state.try_borrow() {
+            Ok(state) => match &*state {
+                State::WaitServerHandshake { conn: own, .. }
+                | State::Connected { conn: own, .. } => *own == conn,
+                State::Disconnected { .. } => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    fn notify(&self, event: SocketEvent) {
+        match self.on_event.try_borrow_mut() {
+            Ok(mut on_event) => (on_event)(event),
+            Err(error) => log_borrow_mut_error("notify: on_event borrow", error),
+        }
+    }
+
+    /// Drop the connection and schedule a reconnect, reporting `reason` if the
+    /// connection was live. The event goes out after the state borrow is
+    /// released.
+    // Unsafe - self should come from a Pinned address
+    unsafe fn disconnect(&self, reason: DisconnectReason, context: &str) {
+        if self.reset(context) {
+            self.notify(SocketEvent::Disconnected(reason));
+        }
+    }
+
+    /// Drop the connection, if any, and schedule a reconnect. Returns whether
+    /// the connection was live.
+    // Unsafe - self should come from a Pinned address
+    unsafe fn reset(&self, context: &str) -> bool {
+        match self.state.try_borrow_mut() {
+            Ok(mut state) => {
+                let was_live = !matches!(&*state, State::Disconnected { .. });
                 *state = State::Disconnected {
                     event: self.create_and_schedule_reconnect(),
                     reconnect_timeout: MIN_TIMEOUT_MS,
                 };
+                was_live
+            }
+            Err(error) => {
+                log_borrow_mut_error(context, error);
+                false
             }
         }
     }
@@ -369,6 +479,13 @@ impl Inner {
 }
 
 impl WriteBuffers {
+    fn pending_bytes(&self) -> usize {
+        self.buffers
+            .iter()
+            .map(|buf| (buf.end - buf.start) as usize)
+            .sum()
+    }
+
     fn push(&mut self, data: &[u8]) {
         let mut data = data;
         if let Some(buf) = self.buffers.back_mut() {
@@ -492,8 +609,13 @@ unsafe extern "C" fn on_write(wev: *mut ngx_event_t) {
         return;
     }
 
+    // The write timer (armed on EAGAIN) is only a retry tick, not a deadline:
+    // a peer that is slow to drain is not a dead one. Clear the flag and try
+    // again. nginx never clears `timedout` itself, so returning early here
+    // left it set for good, and every later writability event was ignored —
+    // queued bytes then went out only when an unrelated `write()` came along.
     if (*wev).timedout() != 0 {
-        return;
+        (*wev).set_timedout(0);
     }
 
     if (*wev).timer_set() != 0 {
@@ -524,11 +646,23 @@ unsafe extern "C" fn on_read(rev: *mut ngx_event_t) {
     let data = conn_data(conn);
     if !data.is_null() {
         if let Some(recv) = conn.recv {
+            let started = Instant::now();
+            let mut delivered = false;
             let mut buf = [0; 16384];
+            let conn_ptr: *mut ngx_connection_t = conn;
             loop {
-                let result = recv(conn, buf.as_mut_ptr(), buf.len());
+                // A failed handshake, a write error or a callback (e.g. the
+                // daemon proxy reconnecting on a decode error) may have closed
+                // this connection. Its slot goes back to nginx's free list and
+                // the requests resumed by the `Disconnected` notification can
+                // take it for an upstream connection, so never touch it again.
+                if !(*data).owns(conn_ptr) {
+                    break;
+                }
+                let result = recv(conn_ptr, buf.as_mut_ptr(), buf.len());
                 if result > 0 {
                     let mut handshake_done = false;
+                    let mut handshake_failed = false;
                     let mut is_connected = false;
                     {
                         let mut state = match (*data).state.try_borrow_mut() {
@@ -566,6 +700,7 @@ unsafe extern "C" fn on_read(rev: *mut ngx_event_t) {
                                         }
                                     }
                                     Err(_) => {
+                                        handshake_failed = true;
                                         *state = State::Disconnected {
                                             event: (*data).create_and_schedule_reconnect(),
                                             reconnect_timeout: MIN_TIMEOUT_MS,
@@ -580,7 +715,12 @@ unsafe extern "C" fn on_read(rev: *mut ngx_event_t) {
                             State::Disconnected { .. } => {}
                         }
                     } // state not borrowed here any more
+                    if handshake_failed {
+                        (*data)
+                            .notify(SocketEvent::Disconnected(DisconnectReason::HandshakeFailed));
+                    }
                     if handshake_done {
+                        (*data).notify(SocketEvent::Connected);
                         let back_data = match (*data).after_handshake.try_borrow_mut() {
                             Ok(mut after_handshake) => (after_handshake)(),
                             Err(error) => {
@@ -589,23 +729,14 @@ unsafe extern "C" fn on_read(rev: *mut ngx_event_t) {
                             }
                         };
                         if !back_data.is_empty() && (*data).write(&back_data).is_err() {
-                            match (*data).state.try_borrow_mut() {
-                                Ok(mut state) => {
-                                    *state = State::Disconnected {
-                                        event: (*data).create_and_schedule_reconnect(),
-                                        reconnect_timeout: MIN_TIMEOUT_MS,
-                                    };
-                                }
-                                Err(error) => {
-                                    log_borrow_mut_error(
-                                        "on_read: state borrow (after_handshake)",
-                                        error,
-                                    );
-                                }
-                            }
+                            (*data).disconnect(
+                                DisconnectReason::SendError,
+                                "on_read: state borrow (after_handshake)",
+                            );
                         }
                     }
                     if is_connected {
+                        delivered = true;
                         let back_data = match (*data).on_read.try_borrow_mut() {
                             Ok(mut on_read) => (on_read)(&buf[..result as usize]),
                             Err(error) => {
@@ -615,63 +746,35 @@ unsafe extern "C" fn on_read(rev: *mut ngx_event_t) {
                         };
 
                         if !back_data.is_empty() && (*data).write(&back_data).is_err() {
-                            match (*data).state.try_borrow_mut() {
-                                Ok(mut state) => {
-                                    *state = State::Disconnected {
-                                        event: (*data).create_and_schedule_reconnect(),
-                                        reconnect_timeout: MIN_TIMEOUT_MS,
-                                    };
-                                }
-                                Err(error) => {
-                                    log_borrow_mut_error("on_read: state borrow (on_read)", error);
-                                }
-                            }
+                            (*data).disconnect(
+                                DisconnectReason::SendError,
+                                "on_read: state borrow (on_read)",
+                            );
                         }
                     }
                 } else if result == 0 {
                     // error, signal connection close
-                    match (*data).state.try_borrow_mut() {
-                        Ok(mut state) => {
-                            *state = State::Disconnected {
-                                event: (*data).create_and_schedule_reconnect(),
-                                reconnect_timeout: MIN_TIMEOUT_MS,
-                            };
-                        }
-                        Err(error) => {
-                            log_borrow_mut_error("on_read: state borrow (result=0)", error);
-                        }
-                    }
+                    (*data).disconnect(DisconnectReason::Eof, "on_read: state borrow (result=0)");
                     break;
                 } else if result == NGX_AGAIN as isize {
-                    if ngx_handle_read_event(conn.read, 0) != NGX_OK as isize {
-                        match (*data).state.try_borrow_mut() {
-                            Ok(mut state) => {
-                                *state = State::Disconnected {
-                                    event: (*data).create_and_schedule_reconnect(),
-                                    reconnect_timeout: MIN_TIMEOUT_MS,
-                                };
-                            }
-                            Err(error) => {
-                                log_borrow_mut_error("on_read: state borrow (NGX_AGAIN)", error);
-                            }
-                        }
+                    if ngx_handle_read_event((*conn_ptr).read, 0) != NGX_OK as isize {
+                        (*data).disconnect(
+                            DisconnectReason::RecvError,
+                            "on_read: state borrow (NGX_AGAIN)",
+                        );
                     }
                     break;
                 } else {
                     // error, retry reconnect
-                    match (*data).state.try_borrow_mut() {
-                        Ok(mut state) => {
-                            *state = State::Disconnected {
-                                event: (*data).create_and_schedule_reconnect(),
-                                reconnect_timeout: MIN_TIMEOUT_MS,
-                            };
-                        }
-                        Err(error) => {
-                            log_borrow_mut_error("on_read: state borrow (error)", error);
-                        }
-                    }
+                    (*data)
+                        .disconnect(DisconnectReason::RecvError, "on_read: state borrow (error)");
                     break;
                 }
+            }
+            if delivered {
+                (*data).notify(SocketEvent::ReadDone {
+                    duration: started.elapsed(),
+                });
             }
         }
     }

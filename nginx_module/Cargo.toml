@@ -14,7 +14,7 @@
   # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [build-dependencies]
-bindgen = "0.72"
+bindgen = "0.73.2"
 
 [dependencies]
 anyhow = "1.0"

@@ -1,7 +1,7 @@
 //! A standalone duplicate of [`crate::unix_socket`] for the yamux daemon proxy.
 //!
 //! This intentionally duplicates the `UnixSocket` implementation so the yamux
-//! transport can evolve independently of the one used by the v2a/v2b daemon
+//! transport can evolve independently of the one used by the v2b daemon
 //! proxies. It is currently a faithful copy exposing the type as
 //! [`YamuxUnixSocket`]: it performs a connection-level handshake on connect, then
 //! hands every subsequent inbound byte to `read_event` (which feeds the yamux
@@ -250,9 +250,10 @@ impl State {
             log,
             hint: std::ptr::null_mut(),
             sid: std::ptr::null_mut(),
-            _bitfield_align_1: Default::default(),
-            _bitfield_1: Default::default(),
-            __bindgen_padding_0: Default::default(),
+            // Everything else, including the storage bindgen generates for
+            // the bitfields and padding (its field names differ between
+            // bindgen versions), is zeroed.
+            ..unsafe { std::mem::zeroed() }
         };
 
         let result = unsafe { ngx_event_connect_peer(&mut pc) };
@@ -355,8 +356,7 @@ impl Inner {
         };
 
         match &mut *state {
-            State::Connected { conn, buffers }
-            | State::WaitServerHandshake { conn, buffers } => {
+            State::Connected { conn, buffers } | State::WaitServerHandshake { conn, buffers } => {
                 if let Err(Disconnected) = buffers.send(*conn) {
                     *state = State::Disconnected {
                         event: self.create_and_schedule_reconnect(),
@@ -556,19 +556,19 @@ unsafe extern "C" fn on_read(rev: *mut ngx_event_t) {
 
                         match &mut *state {
                             State::WaitServerHandshake { conn, buffers } => {
-                                let handshake_result = match (*data).check_handshake.try_borrow_mut()
-                                {
-                                    Ok(mut check_handshake) => {
-                                        (check_handshake)(&buf[..result as usize])
-                                    }
-                                    Err(error) => {
-                                        log_borrow_mut_error(
-                                            "on_read: check_handshake borrow",
-                                            error,
-                                        );
-                                        Err(anyhow::anyhow!("Borrow error"))
-                                    }
-                                };
+                                let handshake_result =
+                                    match (*data).check_handshake.try_borrow_mut() {
+                                        Ok(mut check_handshake) => {
+                                            (check_handshake)(&buf[..result as usize])
+                                        }
+                                        Err(error) => {
+                                            log_borrow_mut_error(
+                                                "on_read: check_handshake borrow",
+                                                error,
+                                            );
+                                            Err(anyhow::anyhow!("Borrow error"))
+                                        }
+                                    };
 
                                 match handshake_result {
                                     Ok(_) => {

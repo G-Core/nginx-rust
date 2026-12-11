@@ -59,7 +59,7 @@ mod wrappers;
 pub use wrappers::{hex_dump, IndexedVar, NgxConfig};
 
 mod unix_socket;
-pub use unix_socket::{Disconnected, UnixSocket};
+pub use unix_socket::{DisconnectReason, Disconnected, SocketEvent, UnixSocket};
 
 mod yamux_unix_socket;
 pub use yamux_unix_socket::YamuxUnixSocket;
