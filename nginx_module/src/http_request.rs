@@ -647,12 +647,6 @@ impl<'a> HttpRequest<'a> {
         // or discarded. If discarding fails (e.g. a malformed chunked body)
         // the connection cannot be made safe for reuse, so close it after
         // this response instead.
-        //
-        // The final response is already decided, so do not answer an
-        // `Expect: 100-continue` with "100 Continue": that would only make
-        // the client upload a body that is thrown away. nginx does the same
-        // before discarding in its special-response path.
-        self.0.set_expect_tested(1);
         if ngx_http_discard_request_body(self.ptr_mut()) != NGX_OK as isize {
             self.0.set_keepalive(0);
         }
