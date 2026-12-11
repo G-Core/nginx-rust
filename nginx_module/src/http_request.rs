@@ -647,6 +647,17 @@ impl<'a> HttpRequest<'a> {
         // or discarded. If discarding fails (e.g. a malformed chunked body)
         // the connection cannot be made safe for reuse, so close it after
         // this response instead.
+        //
+        // The final response is already decided, so an `Expect: 100-continue`
+        // must not be answered with "100 Continue": that would only make the
+        // client upload a body that is thrown away. nginx skips the interim
+        // response when the request has no Expect header, so drop the parsed
+        // header. (nginx itself sets `r->expect_tested` here, but that is a
+        // bitfield: the generated setter wrote another bit of the request on
+        // the preprod build and made every local response fail with "header
+        // already sent". A plain pointer field does not depend on bitfield
+        // layout.)
+        self.0.headers_in.expect = std::ptr::null_mut();
         if ngx_http_discard_request_body(self.ptr_mut()) != NGX_OK as isize {
             self.0.set_keepalive(0);
         }
