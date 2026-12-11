@@ -18,11 +18,11 @@ use crate::{
     bindings::{
         ngx_alloc_chain_link, ngx_buf_t, ngx_chain_s, ngx_hash_find, ngx_hash_key,
         ngx_http_core_main_conf_t, ngx_http_core_module, ngx_http_core_run_phases,
-        ngx_http_finalize_request, ngx_http_get_indexed_variable, ngx_http_headers_in_t,
-        ngx_http_headers_out_t, ngx_http_output_filter, ngx_http_parse_multi_header_lines,
-        ngx_http_request_t, ngx_http_run_posted_requests, ngx_http_send_header,
-        ngx_http_variable_t, ngx_list_part_t, ngx_list_push, ngx_list_t, ngx_module_t, ngx_pcalloc,
-        ngx_posted_events, ngx_table_elt_t,
+        ngx_http_discard_request_body, ngx_http_finalize_request, ngx_http_get_indexed_variable,
+        ngx_http_headers_in_t, ngx_http_headers_out_t, ngx_http_output_filter,
+        ngx_http_parse_multi_header_lines, ngx_http_request_t, ngx_http_run_posted_requests,
+        ngx_http_send_header, ngx_http_variable_t, ngx_list_part_t, ngx_list_push, ngx_list_t,
+        ngx_module_t, ngx_pcalloc, ngx_posted_events, ngx_table_elt_t,
     },
     connection::Connection,
     ngx_post_event, ngx_str_t,
@@ -636,6 +636,20 @@ impl<'a> HttpRequest<'a> {
         // alert and corrupts the response that is already on the wire, so fail
         // before touching `headers_out`.
         anyhow::ensure!(self.0.header_sent() == 0, "response already sent");
+
+        // The request ends here with a locally generated response, usually
+        // before anything read the client request body. nginx requires the
+        // body to be discarded (or read) before a keep-alive connection is
+        // reused: otherwise the unread body bytes are parsed as the next
+        // request on that connection, which is HTTP request smuggling.
+        //
+        // This is a no-op when there is no body or when it was already read
+        // or discarded. If discarding fails (e.g. a malformed chunked body)
+        // the connection cannot be made safe for reuse, so close it after
+        // this response instead.
+        if ngx_http_discard_request_body(self.ptr_mut()) != NGX_OK as isize {
+            self.0.set_keepalive(0);
+        }
 
         for (key, value) in headers {
             let ngx_key = NgxStr::with_pool(pool, key.as_ref())?;
